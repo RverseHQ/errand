@@ -6,7 +6,7 @@ from sqlalchemy.exc import StatementError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, async_sessionmaker
 
 from errand.job import Job, Status
-from errand.model import Base, JobRow
+from errand.model import Base, Errand
 
 LOCK = text("SELECT pg_try_advisory_lock(hashtext('errand.' || current_schema()))")
 """按 schema 区分的会话级锁"""
@@ -46,17 +46,17 @@ class Store:
             await self.lock.close()
 
     async def insert(self, job: Job) -> None:
-        row = JobRow(id=job.id, kind=job.kind, payload=job.payload, status=job.status, created_at=job.created_at)
+        row = Errand(id=job.id, kind=job.kind, payload=job.payload, status=job.status, created_at=job.created_at)
         async with self.sessions.begin() as session:
             session.add(row)
 
     async def get(self, id: str) -> Job | None:
         async with self.sessions() as session:
-            row = await session.scalar(select(JobRow).where(JobRow.id == id))
+            row = await session.scalar(select(Errand).where(Errand.id == id))
         return None if row is None else row.snapshot()
 
     async def running(self) -> list[Job]:
-        query = select(JobRow).where(JobRow.status == Status.RUNNING).order_by(JobRow.seq)
+        query = select(Errand).where(Errand.status == Status.RUNNING).order_by(Errand.seq)
         async with self.sessions() as session:
             rows = (await session.scalars(query)).all()
         return [row.snapshot() for row in rows]
@@ -64,7 +64,7 @@ class Store:
     async def finish(self, id: str, result: Any) -> None:
         """结果无法编码成 JSON 时抛出原始的编码异常"""
 
-        query = update(JobRow).where(JobRow.id == id)
+        query = update(Errand).where(Errand.id == id)
         try:
             async with self.sessions.begin() as session:
                 await session.execute(query.values(status=Status.DONE, result=result, finished_at=datetime.now(UTC)))
@@ -74,13 +74,13 @@ class Store:
             raise
 
     async def fail(self, id: str, error: str) -> None:
-        query = update(JobRow).where(JobRow.id == id)
+        query = update(Errand).where(Errand.id == id)
         async with self.sessions.begin() as session:
             await session.execute(query.values(status=Status.FAILED, error=error, finished_at=datetime.now(UTC)))
 
     async def count_failure(self, id: str) -> int:
         """记一次失败, 返回累计次数"""
 
-        query = update(JobRow).where(JobRow.id == id).values(failures=JobRow.failures + 1).returning(JobRow.failures)
+        query = update(Errand).where(Errand.id == id).values(failures=Errand.failures + 1).returning(Errand.failures)
         async with self.sessions.begin() as session:
             return (await session.execute(query)).scalar_one()
