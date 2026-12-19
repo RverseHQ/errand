@@ -22,10 +22,13 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import Row
 from sqlalchemy.exc import StatementError
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from sqlalchemy.types import TypeEngine
 
 from errand.job import Job, Status
+
+LOCK = text("SELECT pg_try_advisory_lock(hashtext('errand.' || current_schema()))")
+"""按 schema 区分的会话级锁, 同一个 schema 里的 errand_jobs 同一时刻只归一个进程恢复"""
 
 
 class Moment(TypeDecorator[datetime]):
@@ -85,12 +88,14 @@ COLUMNS = (
 class Store:
     """差事在服务数据库中的持久化"""
 
-    def __init__(self, engine: AsyncEngine) -> None:
+    def __init__(self, engine: AsyncEngine, lock: AsyncConnection | None) -> None:
         self.engine = engine
+        self.lock = lock
+        """PostgreSQL 上持锁的专用连接, 进程死后由 pg 随会话释放锁"""
 
     @classmethod
     async def open(cls, engine: AsyncEngine) -> Self:
-        """建表, 并迁入早期版本的 jobs 表
+        """建表, 并迁入早期版本的 jobs 表, PostgreSQL 上还要占用一个连接用于持锁
 
         参数
         - engine: 服务自己的异步 engine
@@ -98,7 +103,23 @@ class Store:
 
         async with engine.begin() as conn:
             await conn.run_sync(migrate)
-        return cls(engine)
+        return cls(engine, await engine.connect() if engine.dialect.name == "postgresql" else None)
+
+    async def take(self) -> bool:
+        """尝试接管库里未办完的差事, 其他活着的进程已经接管时返回 False, SQLite 上总是成功"""
+
+        if self.lock is None:
+            return True
+        taken = await self.lock.scalar(LOCK)
+        await self.lock.commit()
+        return bool(taken)
+
+    async def close(self) -> None:
+        """废弃持锁的连接让 pg 释放锁, 不能还回连接池, 那样锁会留在池里的连接上"""
+
+        if self.lock is not None:
+            await self.lock.invalidate()
+            await self.lock.close()
 
     async def insert(self, job: Job) -> None:
         async with self.engine.begin() as conn:

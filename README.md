@@ -22,10 +22,11 @@ is no broker, no worker process, and no configuration. Capabilities are added wh
 a real workload needs them, and the code is refactored then, not prepared in advance.
 
 - Small core. The only runtime dependency is SQLAlchemy, which the service already uses.
-- Your database, one process. Jobs live in an `errand_jobs` table in the database the
+- Your database, one owner. Jobs live in an `errand_jobs` table in the database the
   service already has, SQLite or PostgreSQL, behind the service's own `AsyncEngine`.
-  One process uses the queue at a time, which the deployment guarantees.
-- At-least-once. Interrupted jobs rerun from the start on the next launch. Side effects
+  A process reruns the jobs another left unfinished only once it has taken over the
+  database, so a rolling update never runs a job twice.
+- At-least-once. Interrupted jobs rerun from the start once the next process takes over. Side effects
   a handler made before the interruption, such as a callback, happen again, so make
   them idempotent downstream, for example by keying them on the job id.
 - Failure is a result. A raised exception ends the job as `failed` once the attempts its
@@ -71,7 +72,7 @@ event loop can, so timeouts are composed.
 | `await queue.submit(kind, payload)` | Persist a job, start it, and return its id. |
 | `await queue.get(id)` | Read a snapshot of a job, or `None`. |
 | `await queue.running()` | List snapshots of unfinished jobs in submission order, including interrupted ones awaiting rerun. |
-| `async with queue` | Create the table if missing and rerun interrupted jobs on enter. Cancel running jobs on exit. |
+| `async with queue` | Create the table if missing and accept jobs on enter. Rerun interrupted jobs once the process takes over the database, at once or, on PostgreSQL, after the previous process exits. Cancel running jobs on exit. |
 | `Job` | `id`, `kind`, `payload`, `status`, `result`, `error`, `created_at`, `finished_at`. Times are UTC. |
 | `Status` | `running`, `done`, `failed`. |
 
@@ -390,12 +391,19 @@ no other change. The driver is the service's choice, such as `aiosqlite`, `async
       return not (type_ == "table" and name.startswith("errand_"))
   ```
 
-- One process. Recovery reruns every unfinished job on enter, which is only right when
-  no other process is still running them, and nothing checks this. Run one instance
-  against the database, and stop the old one before the new one starts, for example
-  with `strategy: type: Recreate` instead of a rolling update, at the cost of a few
-  seconds of downtime per release. Any other process that enters the queue, such as a
-  one-off script, reruns the unfinished jobs too.
+- Takeover. Unfinished jobs are rerun only when no other process can still be running
+  them. On PostgreSQL a process takes over the database by holding a session-level
+  advisory lock, on a connection of its own from the pool, and pg releases it when that
+  connection closes, even on a crash. A process that starts while the previous one is
+  still alive, as in a rolling update, accepts and runs new jobs at once, tries the lock
+  every second, and reruns what the previous one left once it exits. During the overlap
+  each process applies the concurrency limits on its own.
+- At most two processes. A takeover reruns every unfinished job that is not its own, so
+  at most an old and a new process may overlap. More replicas would need jobs owned one
+  by one, which `errand` does not have.
+- Session pooling. The lock lives in a session, so connect directly or through a
+  session-mode pooler, not a transaction-mode one such as PgBouncer in that mode.
+- SQLite. A process takes over on enter, so run one process per file.
 - Upgrading from 0.5. Point an engine at the old file, for example
   `sqlite+aiosqlite:///errand.db`, and the first enter moves its `jobs` table into
   `errand_jobs`.
@@ -406,7 +414,7 @@ Added when a real workload needs them, not before.
 
 Execution:
 
-- a lock that enforces one process per database
+- a file lock that enforces one process per SQLite database
 
 Submission:
 

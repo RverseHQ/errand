@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from datetime import UTC, datetime
 from typing import Any, Self
 from uuid import uuid4
@@ -11,6 +11,9 @@ from errand.job import Handler, Job
 from errand.store import Store
 
 logger = logging.getLogger("errand")
+
+TAKEOVER_INTERVAL = 1
+"""没能接管时重试的间隔秒数"""
 
 
 def backoff(failures: int) -> float:
@@ -24,7 +27,8 @@ class Queue:
 
     提交即落盘并立刻起跑, 进程重启后未办完的差事从头重跑, 处理函数需要容忍重跑.
     差事记录在服务自己的库里的 errand_jobs 表, 随 async with 打开和关闭, 提交与查询都要在其中进行.
-    只能在事件循环所在线程使用, 同一个库同一时刻只允许一个进程使用, 由部署保证
+    重跑发生在接管时: 打开后立即可以提交, 等上一个进程退出, 接管了库, 才重跑它留下的差事,
+    所以同一时刻最多容许一个旧进程和一个新进程. 只能在事件循环所在线程使用
 
     参数
     - engine: 服务自己的 SQLAlchemy 异步 engine, 支持 SQLite 和 PostgreSQL, 由服务负责释放
@@ -38,6 +42,8 @@ class Queue:
         self._attempts: dict[str, int] = {}
         self._slots: dict[str, asyncio.Semaphore] = {}
         self._tasks: set[asyncio.Task[None]] = set()
+        self._mine: set[str] | None = None
+        """接管前本进程提交的差事, 接管时不重跑它们, 不在等待接管时为空"""
         self._open = False
 
     def handler(self, kind: str, concurrency: int | None = None, attempts: int = 1) -> Callable[[Handler], Handler]:
@@ -80,6 +86,8 @@ class Queue:
         if kind not in self._handlers:
             raise KeyError(f"未注册的差事类型: {kind}")
         job = Job(uuid4().hex, kind, payload, created_at=datetime.now(UTC))
+        if self._mine is not None:
+            self._mine.add(job.id)
         await self._connected().insert(job)
         self._start(job)
         return job.id
@@ -98,17 +106,26 @@ class Queue:
         return await self._connected().running()
 
     async def __aenter__(self) -> Self:
-        """准备好表结构并重跑上次未办完的差事"""
+        """准备好表结构并开放提交, 能接管就立即重跑未办完的差事, 否则在后台等到接管再重跑"""
 
         if self._store is not None:
             raise RuntimeError("队列已启动")
         store = await Store.open(self.engine)
-        interrupted = await store.running()
+        try:
+            taken = await store.take()
+            interrupted = await store.running() if taken else []
+        except BaseException:
+            await store.close()
+            raise
         self._store = store
         self._slots = {kind: asyncio.Semaphore(limit) for kind, limit in self._concurrency.items()}
         self._open = True
         for job in interrupted:
             self._start(job)
+        if not taken:
+            logger.info("库正被其他进程使用, 等它退出后接管未办完的差事")
+            self._mine = set()
+            self._spawn(self._take_over(), "errand-takeover")
         return self
 
     async def __aexit__(self, *exc_info: object) -> None:
@@ -121,7 +138,8 @@ class Queue:
         try:
             await asyncio.gather(*tasks, return_exceptions=True)
         finally:
-            self._store = None
+            store, self._store, self._mine = self._connected(), None, None
+            await store.close()
 
     def _connected(self) -> Store:
         """当前打开的存储, 不在 async with 中时报错"""
@@ -131,9 +149,33 @@ class Queue:
         return self._store
 
     def _start(self, job: Job) -> None:
-        task = asyncio.create_task(self._run(job), name=f"errand-{job.kind}-{job.id}")
+        self._spawn(self._run(job), f"errand-{job.kind}-{job.id}")
+
+    def _spawn(self, coroutine: Coroutine[Any, Any, None], name: str) -> None:
+        """起一个随队列关闭而取消的任务"""
+
+        task = asyncio.create_task(coroutine, name=name)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    async def _take_over(self) -> None:
+        """等占着库的进程退出, 接管后重跑它留下的差事, 跳过本进程提交的"""
+
+        store = self._connected()
+        try:
+            while True:
+                if await store.take():
+                    break
+                await asyncio.sleep(TAKEOVER_INTERVAL)
+            interrupted = await store.running()
+        except Exception:
+            logger.exception("接管失败, 未办完的差事要等下次启动才会重跑")
+            return
+        mine, self._mine = self._mine or set(), None
+        logger.info("已接管, 重跑未办完的差事")
+        for job in interrupted:
+            if job.id not in mine:
+                self._start(job)
 
     async def _run(self, job: Job) -> None:
         """办理一件差事并落下结果, 失败且还有剩余次数时退避重试, 退避期间不占并发名额"""

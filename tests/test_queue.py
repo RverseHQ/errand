@@ -5,6 +5,7 @@ from datetime import UTC
 from pathlib import Path
 
 import pytest
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -507,3 +508,61 @@ def test_backoff_doubles_up_to_an_hour() -> None:
 def test_rejects_attempts_below_one(engine: AsyncEngine) -> None:
     with pytest.raises(ValueError, match="尝试次数至少为 1"):
         Queue(engine).handler("bad", attempts=0)
+
+
+def test_takes_over_after_previous_process_exits(postgres_url: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("errand.queue.TAKEOVER_INTERVAL", 0.01)
+    runs: list[tuple[str, str]] = []
+    started = asyncio.Event()
+    rerun = asyncio.Event()
+    gate = asyncio.Event()
+
+    def build(name: str) -> Queue:
+        queue = Queue(create_async_engine(postgres_url, poolclass=NullPool))
+
+        @queue.handler("long")
+        async def long(job: Job) -> str:
+            runs.append((name, job.payload))
+            started.set()
+            if (name, job.payload) == ("new", "left"):
+                rerun.set()
+            if name == "old":
+                await asyncio.sleep(3600)
+            await gate.wait()
+            return name
+
+        return queue
+
+    async def main() -> None:
+        old, new = build("old"), build("new")
+        await old.__aenter__()
+        left = await old.submit("long", "left")
+        await started.wait()
+        async with new:
+            own = await new.submit("long", "own")
+            await asyncio.sleep(0.1)
+            assert runs == [("old", "left"), ("new", "own")]
+            await old.__aexit__(None, None, None)
+            async with asyncio.timeout(5):
+                await rerun.wait()
+            gate.set()
+            assert (await settle(new, left)).result == "new"
+            assert (await settle(new, own)).result == "new"
+        assert runs == [("old", "left"), ("new", "own"), ("new", "left")]
+
+    asyncio.run(main())
+
+
+def test_releases_lock_on_exit_with_a_pooled_engine(postgres_url: str) -> None:
+    async def main() -> None:
+        pooled = create_async_engine(postgres_url)
+        try:
+            async with Queue(pooled):
+                pass
+            async with pooled.connect() as conn:
+                held = await conn.scalar(text("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'"))
+            assert held == 0
+        finally:
+            await pooled.dispose()
+
+    asyncio.run(main())

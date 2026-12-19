@@ -8,10 +8,14 @@ from errand.store import Store
 
 
 def run(engine: AsyncEngine, body: Callable[[Store], Awaitable[None]]) -> None:
-    """打开一次存储并执行, 每次调用相当于一次进程生命周期"""
+    """打开一次存储, 执行完毕后关闭, 每次调用相当于一次进程生命周期"""
 
     async def main() -> None:
-        await body(await Store.open(engine))
+        store = await Store.open(engine)
+        try:
+            await body(store)
+        finally:
+            await store.close()
 
     asyncio.run(main())
 
