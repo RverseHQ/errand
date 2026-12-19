@@ -1,9 +1,12 @@
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import JSON, Column, DateTime, Dialect, Integer, MetaData, String, Table, Text, TypeDecorator
+from sqlalchemy import JSON, DateTime, Dialect, String, Text, TypeDecorator
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.types import TypeEngine
+
+from errand.job import Job, Status
 
 
 class Moment(TypeDecorator[datetime]):
@@ -32,19 +35,29 @@ class Moment(TypeDecorator[datetime]):
 
 Json = JSON().with_variant(JSONB(), "postgresql")
 
-metadata = MetaData()
 
-jobs = Table(
-    "errand_jobs",
-    metadata,
-    Column("seq", Integer, primary_key=True),
-    Column("id", String, nullable=False, unique=True),
-    Column("kind", String, nullable=False),
-    Column("payload", Json, nullable=False),
-    Column("status", String, nullable=False),
-    Column("result", Json),
-    Column("error", Text),
-    Column("created_at", Moment),
-    Column("finished_at", Moment),
-    Column("failures", Integer, nullable=False, server_default="0"),
-)
+class Base(DeclarativeBase):
+    """errand 自己的表, 不进服务的 metadata"""
+
+
+class JobRow(Base):
+    """errand_jobs 表里的一件差事"""
+
+    __tablename__ = "errand_jobs"
+
+    seq: Mapped[int] = mapped_column(primary_key=True)
+    """提交顺序"""
+    id: Mapped[str] = mapped_column(unique=True)
+    kind: Mapped[str]
+    payload: Mapped[Any] = mapped_column(Json, nullable=False)
+    status: Mapped[str]
+    result: Mapped[Any] = mapped_column(Json, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime | None] = mapped_column(Moment)
+    finished_at: Mapped[datetime | None] = mapped_column(Moment)
+    failures: Mapped[int] = mapped_column(server_default="0")
+
+    def snapshot(self) -> Job:
+        return Job(
+            self.id, self.kind, self.payload, Status(self.status), self.result, self.error, self.created_at, self.finished_at
+        )

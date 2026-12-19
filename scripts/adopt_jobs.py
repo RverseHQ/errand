@@ -10,7 +10,7 @@ from pathlib import Path
 
 from sqlalchemy import create_engine, inspect, text
 
-from errand.model import metadata
+from errand.model import Base
 
 
 def adopt(path: Path) -> int:
@@ -29,7 +29,7 @@ def adopt(path: Path) -> int:
         if not {"id", "kind", "payload", "status", "result", "error"} <= columns:
             raise SystemExit("jobs 表不是 errand 的, 未做改动")
 
-        metadata.create_all(conn)
+        Base.metadata.create_all(conn)
         created_at = "created_at" if "created_at" in columns else "NULL"
         finished_at = "finished_at" if "finished_at" in columns else "NULL"
         failures = "failures" if "failures" in columns else "0"
