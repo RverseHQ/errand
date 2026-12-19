@@ -174,6 +174,7 @@ class Queue:
                 await asyncio.sleep(TAKEOVER_INTERVAL)
         except Exception:
             logger.exception("接管失败, 未办完的差事要等下次启动才会重跑")
+            self._mine = None
             return
         logger.info("已接管, 重跑未办完的差事")
 
