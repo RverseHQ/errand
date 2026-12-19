@@ -78,20 +78,6 @@ event loop can, so timeouts are composed.
 
 ## Usage
 
-### Handlers
-
-```python
-from errand import Job, Queue
-from sqlalchemy.ext.asyncio import create_async_engine
-
-queue = Queue(create_async_engine("sqlite+aiosqlite:///app.db"))
-
-
-@queue.handler("greet")
-async def greet(job: Job) -> str:
-    return f"hello {job.payload['name']}"
-```
-
 ### Submitting jobs
 
 ```python

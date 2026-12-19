@@ -1,6 +1,5 @@
 import asyncio
 import os
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -25,15 +24,14 @@ def postgres_url() -> str:
 
     if POSTGRES_URL is None:
         pytest.skip("未设置 ERRAND_TEST_POSTGRES_URL")
+
     asyncio.run(reset(create_async_engine(POSTGRES_URL, poolclass=NullPool)))
     return POSTGRES_URL
 
 
 @pytest.fixture(params=["sqlite", "postgresql"])
-def engine(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[AsyncEngine]:
+def engine(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncEngine:
     """每个测试一个空库, 不用连接池, 以便跨多个 asyncio.run 模拟重启"""
 
-    if request.param == "sqlite":
-        yield create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'q.db'}", poolclass=NullPool)
-        return
-    yield create_async_engine(request.getfixturevalue("postgres_url"), poolclass=NullPool)
+    url = f"sqlite+aiosqlite:///{tmp_path / 'q.db'}" if request.param == "sqlite" else request.getfixturevalue("postgres_url")
+    return create_async_engine(url, poolclass=NullPool)

@@ -26,6 +26,10 @@ def adopt(path: Path) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run([sys.executable, str(SCRIPT), str(path)], capture_output=True)
 
 
+def queue_on(path: Path) -> Queue:
+    return Queue(create_async_engine(f"sqlite+aiosqlite:///{path}", poolclass=NullPool))
+
+
 def tables(path: Path) -> set[str]:
     with closing(sqlite3.connect(path)) as db:
         return {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
@@ -41,7 +45,7 @@ def test_adopts_jobs_table_without_timestamps(tmp_path: Path) -> None:
     assert adopt(path).returncode == 0
     assert adopt(path).returncode == 0
     assert tables(path) == {"errand_jobs"}
-    queue = Queue(create_async_engine(f"sqlite+aiosqlite:///{path}", poolclass=NullPool))
+    queue = queue_on(path)
 
     async def main() -> None:
         async with queue:
@@ -65,7 +69,7 @@ def test_adopts_jobs_table_in_submission_order(tmp_path: Path) -> None:
         db.commit()
 
     assert adopt(path).returncode == 0
-    queue = Queue(create_async_engine(f"sqlite+aiosqlite:///{path}", poolclass=NullPool))
+    queue = queue_on(path)
     gate = asyncio.Event()
 
     @queue.handler("wait")
@@ -95,7 +99,7 @@ def test_adopts_again_after_a_run_that_only_created_the_table(tmp_path: Path) ->
         db.commit()
 
     assert adopt(path).returncode == 0
-    queue = Queue(create_async_engine(f"sqlite+aiosqlite:///{path}", poolclass=NullPool))
+    queue = queue_on(path)
 
     async def main() -> None:
         async with queue:
@@ -130,7 +134,7 @@ def test_queue_does_not_touch_an_old_jobs_table(tmp_path: Path) -> None:
         db.execute(OLDEST)
         db.execute("INSERT INTO jobs VALUES ('old', 'echo', '1', 'done', '1', NULL)")
         db.commit()
-    queue = Queue(create_async_engine(f"sqlite+aiosqlite:///{path}", poolclass=NullPool))
+    queue = queue_on(path)
 
     async def main() -> None:
         async with queue:

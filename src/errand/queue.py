@@ -85,11 +85,14 @@ class Queue:
 
         if not self._open:
             raise RuntimeError("队列未启动")
+
         if kind not in self._kinds:
             raise KeyError(f"未注册的差事类型: {kind}")
+
         job = Job(uuid4().hex, kind, payload, created_at=datetime.now(UTC))
         if self._mine is not None:
             self._mine.add(job.id)
+
         await self._connected().insert(job)
         self._start(job)
         return job.id
@@ -107,6 +110,7 @@ class Queue:
     async def __aenter__(self) -> Self:
         if self._store is not None:
             raise RuntimeError("队列已启动")
+
         store = await Store.open(self.engine)
         self._store = store
         self._slots = {

@@ -25,6 +25,7 @@ class Moment(TypeDecorator[datetime]):
     def process_result_value(self, value: Any, dialect: Dialect) -> datetime | None:
         if value is None:
             return None
+
         at = datetime.fromisoformat(value) if isinstance(value, str) else value
         return at.astimezone(UTC)
 

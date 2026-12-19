@@ -24,6 +24,7 @@ def adopt(path: Path) -> int:
         inspector = inspect(conn)
         if "jobs" not in inspector.get_table_names():
             return 0
+
         columns = {column["name"] for column in inspector.get_columns("jobs")}
         if not {"id", "kind", "payload", "status", "result", "error"} <= columns:
             raise SystemExit("jobs 表不是 errand 的, 未做改动")
