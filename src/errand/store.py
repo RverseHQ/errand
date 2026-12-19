@@ -4,7 +4,6 @@ from typing import Any, Self
 from sqlalchemy import (
     JSON,
     Column,
-    Connection,
     DateTime,
     Dialect,
     Integer,
@@ -14,7 +13,6 @@ from sqlalchemy import (
     Text,
     TypeDecorator,
     insert,
-    inspect,
     select,
     text,
     update,
@@ -95,14 +93,14 @@ class Store:
 
     @classmethod
     async def open(cls, engine: AsyncEngine) -> Self:
-        """建表, 并迁入早期版本的 jobs 表, PostgreSQL 上还要占用一个连接用于持锁
+        """建表, PostgreSQL 上还要占用一个连接用于持锁
 
         参数
         - engine: 服务自己的异步 engine
         """
 
         async with engine.begin() as conn:
-            await conn.run_sync(migrate)
+            await conn.run_sync(metadata.create_all)
         return cls(engine, await engine.connect() if engine.dialect.name == "postgresql" else None)
 
     async def take(self) -> bool:
@@ -164,36 +162,6 @@ class Store:
         query = update(jobs).where(jobs.c.id == id).values(failures=jobs.c.failures + 1).returning(jobs.c.failures)
         async with self.engine.begin() as conn:
             return (await conn.execute(query)).scalar_one()
-
-
-def migrate(conn: Connection) -> None:
-    """建表, 并迁入早期版本的 jobs 表, 在打开时的事务中执行, 可重复执行"""
-
-    tables = set(inspect(conn).get_table_names())
-    metadata.create_all(conn)
-
-    if conn.dialect.name == "sqlite" and "jobs" in tables:
-        adopt(conn)
-
-
-def adopt(conn: Connection) -> None:
-    """把 0.5 及更早版本 SQLite 文件里的 jobs 表迁入 errand_jobs, 保留提交顺序, 不是 errand 的表则不动"""
-
-    columns = {column["name"] for column in inspect(conn).get_columns("jobs")}
-    if not {"id", "kind", "payload", "status", "result", "error"} <= columns:
-        return
-
-    created_at = "created_at" if "created_at" in columns else "NULL"
-    finished_at = "finished_at" if "finished_at" in columns else "NULL"
-    failures = "failures" if "failures" in columns else "0"
-    conn.execute(
-        text(
-            "INSERT INTO errand_jobs (id, kind, payload, status, result, error, created_at, finished_at, failures)"
-            f" SELECT id, kind, payload, status, result, error, {created_at}, {finished_at}, {failures}"
-            " FROM jobs ORDER BY rowid"
-        )
-    )
-    conn.execute(text("DROP TABLE jobs"))
 
 
 def restore(row: Row[Any, Any, Any, Any, Any, Any, Any, Any]) -> Job:

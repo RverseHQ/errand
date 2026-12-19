@@ -1,8 +1,5 @@
 import asyncio
-import sqlite3
-from contextlib import closing
 from datetime import UTC
-from pathlib import Path
 
 import pytest
 from sqlalchemy import text
@@ -90,102 +87,6 @@ def test_records_timestamps_in_utc(engine: AsyncEngine) -> None:
             assert job.created_at <= job.finished_at
 
     asyncio.run(main())
-
-
-def test_adopts_jobs_table_without_timestamps(tmp_path: Path) -> None:
-    path = tmp_path / "q.db"
-    with closing(sqlite3.connect(path)) as db:
-        db.execute(
-            "CREATE TABLE jobs (id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL,"
-            " status TEXT NOT NULL, result TEXT, error TEXT)"
-        )
-        db.execute("INSERT INTO jobs VALUES ('old', 'echo', '1', 'done', '1', NULL)")
-        db.commit()
-    queue = Queue(create_async_engine(f"sqlite+aiosqlite:///{path}", poolclass=NullPool))
-
-    @queue.handler("echo")
-    async def echo(job: Job) -> object:
-        return job.payload
-
-    async def main() -> None:
-        async with queue:
-            assert await queue.get("old") == Job("old", "echo", 1, Status.DONE, 1)
-            assert (await settle(queue, await queue.submit("echo", 2))).created_at is not None
-
-    asyncio.run(main())
-    with closing(sqlite3.connect(path)) as db:
-        tables = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    assert tables == {"errand_jobs"}
-
-
-def test_adopts_jobs_table_in_submission_order(tmp_path: Path) -> None:
-    path = tmp_path / "q.db"
-    with closing(sqlite3.connect(path)) as db:
-        db.execute(
-            "CREATE TABLE jobs (id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL,"
-            " result TEXT, error TEXT, created_at TEXT, finished_at TEXT, failures INTEGER NOT NULL DEFAULT 0)"
-        )
-        for id in ("c", "a", "b"):
-            db.execute(
-                "INSERT INTO jobs VALUES (?, 'wait', '\"你好\"', 'running', NULL, NULL, '2026-01-01T00:00:00+00:00', NULL, 1)",
-                (id,),
-            )
-        db.commit()
-    queue = Queue(create_async_engine(f"sqlite+aiosqlite:///{path}", poolclass=NullPool))
-    gate = asyncio.Event()
-
-    @queue.handler("wait")
-    async def wait(job: Job) -> None:
-        await gate.wait()
-
-    async def main() -> None:
-        async with queue:
-            jobs = await queue.running()
-            assert [(job.id, job.payload) for job in jobs] == [("c", "你好"), ("a", "你好"), ("b", "你好")]
-            assert jobs[0].created_at is not None
-            assert jobs[0].created_at.tzinfo is UTC
-
-    asyncio.run(main())
-
-
-def test_adopts_jobs_table_after_crash_between_create_and_copy(tmp_path: Path) -> None:
-    path = tmp_path / "q.db"
-    with closing(sqlite3.connect(path)) as db:
-        db.execute(
-            "CREATE TABLE jobs (id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL,"
-            " status TEXT NOT NULL, result TEXT, error TEXT)"
-        )
-        db.execute("INSERT INTO jobs VALUES ('old', 'echo', '1', 'done', '1', NULL)")
-        db.execute(
-            "CREATE TABLE errand_jobs (seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, kind TEXT NOT NULL,"
-            " payload JSON NOT NULL, status TEXT NOT NULL, result JSON, error TEXT, created_at TEXT,"
-            " finished_at TEXT, failures INTEGER DEFAULT 0 NOT NULL)"
-        )
-        db.commit()
-    queue = Queue(create_async_engine(f"sqlite+aiosqlite:///{path}", poolclass=NullPool))
-
-    async def main() -> None:
-        async with queue:
-            assert await queue.get("old") == Job("old", "echo", 1, Status.DONE, 1)
-
-    asyncio.run(main())
-
-
-def test_leaves_unrelated_jobs_table_alone(tmp_path: Path) -> None:
-    path = tmp_path / "q.db"
-    with closing(sqlite3.connect(path)) as db:
-        db.execute("CREATE TABLE jobs (id INTEGER PRIMARY KEY, title TEXT)")
-        db.execute("INSERT INTO jobs VALUES (1, 'engineer')")
-        db.commit()
-    queue = Queue(create_async_engine(f"sqlite+aiosqlite:///{path}", poolclass=NullPool))
-
-    async def main() -> None:
-        async with queue:
-            assert await queue.running() == []
-
-    asyncio.run(main())
-    with closing(sqlite3.connect(path)) as db:
-        assert db.execute("SELECT * FROM jobs").fetchall() == [(1, "engineer")]
 
 
 def test_interrupted_job_reruns_after_restart(engine: AsyncEngine) -> None:

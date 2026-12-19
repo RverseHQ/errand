@@ -404,9 +404,10 @@ no other change. The driver is the service's choice, such as `aiosqlite`, `async
 - Session pooling. The lock lives in a session, so connect directly or through a
   session-mode pooler, not a transaction-mode one such as PgBouncer in that mode.
 - SQLite. A process takes over on enter, so run one process per file.
-- Upgrading from 0.5. Point an engine at the old file, for example
-  `sqlite+aiosqlite:///errand.db`, and the first enter moves its `jobs` table into
-  `errand_jobs`.
+- Upgrading from 0.5. Stop the service and run `uv run scripts/adopt_jobs.py errand.db`
+  from a checkout of this repository once. It moves the `jobs` table of the old file into
+  `errand_jobs`. Then point an engine at the file, for example
+  `sqlite+aiosqlite:///errand.db`. The queue itself does not read the old table.
 
 ## Roadmap
 
