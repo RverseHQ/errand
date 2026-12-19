@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, async_sessionma
 from errand.job import Job, Status
 from errand.model import Base, JobRecord
 
-LOCK = text("SELECT pg_try_advisory_lock(hashtext('errand.' || current_schema()))")
+LOCK_KEY = "hashtext('errand.' || current_schema())"
 """按 schema 区分的会话级锁"""
 
 
@@ -28,15 +28,24 @@ class Store:
             await conn.run_sync(Base.metadata.create_all)
         return cls(engine, await engine.connect() if engine.dialect.name == "postgresql" else None)
 
-    async def take(self) -> bool:
+    async def try_take(self) -> bool:
         """尝试接管库, 已被其他活着的进程接管时返回 False, SQLite 上总是成功"""
 
         if self.lock is None:
             return True
 
-        taken = await self.lock.scalar(LOCK)
+        taken = await self.lock.scalar(text(f"SELECT pg_try_advisory_lock({LOCK_KEY})"))
         await self.lock.commit()
         return bool(taken)
+
+    async def take(self) -> None:
+        """等待上一个 PostgreSQL 会话释放锁并接管"""
+
+        if self.lock is not None:
+            await self.lock.execute(text("SET lock_timeout = 0"))
+            await self.lock.execute(text("SET statement_timeout = 0"))
+            await self.lock.execute(text(f"SELECT pg_advisory_lock({LOCK_KEY})"))
+            await self.lock.commit()
 
     async def close(self) -> None:
         """废弃持锁的连接, 还回连接池的话锁会留在那个连接上"""

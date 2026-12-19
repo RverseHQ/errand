@@ -411,8 +411,7 @@ def test_rejects_attempts_below_one(engine: AsyncEngine) -> None:
         Queue(engine).handler("bad", attempts=0)
 
 
-def test_takes_over_after_previous_process_exits(postgres_url: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("errand.queue.TAKEOVER_INTERVAL", 0.01)
+def test_takes_over_after_previous_process_exits(postgres_url: str) -> None:
     runs: list[tuple[str, str]] = []
     started = asyncio.Event()
     rerun = asyncio.Event()
