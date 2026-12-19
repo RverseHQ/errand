@@ -9,7 +9,9 @@ authors = [
     { name = "rainzee wang", email = "rainzee.w@gmail.com" }
 ]
 requires-python = ">=3.13"
-dependencies = []
+dependencies = [
+    "sqlalchemy[asyncio]>=2.0",
+]
 
 [build-system]
 requires = ["uv_build>=0.13.9,<0.14.0"]
@@ -17,6 +19,8 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+    "aiosqlite>=0.22.1",
+    "asyncpg>=0.32.0",
     "pytest>=9.2.0",
     "ruff>=0.17.6",
     "ty>=0.0.109",

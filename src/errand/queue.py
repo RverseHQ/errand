@@ -2,9 +2,10 @@ import asyncio
 import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any, Self
 from uuid import uuid4
+
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from errand.job import Handler, Job
 from errand.store import Store
@@ -22,15 +23,15 @@ class Queue:
     """单进程内的持久化异步任务队列
 
     提交即落盘并立刻起跑, 进程重启后未办完的差事从头重跑, 处理函数需要容忍重跑.
-    数据库连接随 async with 打开和关闭, 提交与查询都要在其中进行.
-    只能在事件循环所在线程使用, 同一个数据库文件只允许一个进程使用
+    差事记录在服务自己的库里的 errand_jobs 表, 随 async with 打开和关闭, 提交与查询都要在其中进行.
+    只能在事件循环所在线程使用, 同一个库同一时刻只允许一个进程使用, 由部署保证
 
     参数
-    - path: SQLite 数据库文件路径
+    - engine: 服务自己的 SQLAlchemy 异步 engine, 支持 SQLite 和 PostgreSQL, 由服务负责释放
     """
 
-    def __init__(self, path: str | Path) -> None:
-        self.path = path
+    def __init__(self, engine: AsyncEngine) -> None:
+        self.engine = engine
         self._store: Store | None = None
         self._handlers: dict[str, Handler] = {}
         self._concurrency: dict[str, int] = {}
@@ -66,7 +67,7 @@ class Queue:
 
         return register
 
-    def submit(self, kind: str, payload: Any) -> str:
+    async def submit(self, kind: str, payload: Any) -> str:
         """提交一件差事并返回它的标识
 
         参数
@@ -79,37 +80,39 @@ class Queue:
         if kind not in self._handlers:
             raise KeyError(f"未注册的差事类型: {kind}")
         job = Job(uuid4().hex, kind, payload, created_at=datetime.now(UTC))
-        self._connected().insert(job)
+        await self._connected().insert(job)
         self._start(job)
         return job.id
 
-    def get(self, id: str) -> Job | None:
+    async def get(self, id: str) -> Job | None:
         """查询一件差事的当前快照"""
 
-        return self._connected().get(id)
+        return await self._connected().get(id)
 
-    def running(self) -> list[Job]:
+    async def running(self) -> list[Job]:
         """未到终态的差事快照, 按提交顺序
 
         包括被中断后等待下次启动重跑的差事, 不保证每件都正在执行
         """
 
-        return self._connected().running()
+        return await self._connected().running()
 
     async def __aenter__(self) -> Self:
-        """打开数据库并重跑上次未办完的差事"""
+        """准备好表结构并重跑上次未办完的差事"""
 
         if self._store is not None:
             raise RuntimeError("队列已启动")
-        self._store = Store(self.path)
+        store = await Store.open(self.engine)
+        interrupted = await store.running()
+        self._store = store
         self._slots = {kind: asyncio.Semaphore(limit) for kind, limit in self._concurrency.items()}
         self._open = True
-        for job in self._store.running():
+        for job in interrupted:
             self._start(job)
         return self
 
     async def __aexit__(self, *exc_info: object) -> None:
-        """取消在办的差事并关闭数据库, 这些差事保持 running 状态等待下次启动重跑"""
+        """取消在办的差事, 这些差事保持 running 状态等待下次启动重跑"""
 
         self._open = False
         tasks = list(self._tasks)
@@ -118,7 +121,6 @@ class Queue:
         try:
             await asyncio.gather(*tasks, return_exceptions=True)
         finally:
-            self._connected().close()
             self._store = None
 
     def _connected(self) -> Store:
@@ -145,13 +147,13 @@ class Queue:
                 else:
                     async with slot:
                         result = await handler(job)
-                self._connected().finish(job.id, result)
+                await self._connected().finish(job.id, result)
                 return
             except Exception as error:
-                failures = self._connected().count_failure(job.id)
+                failures = await self._connected().count_failure(job.id)
                 if failures >= self._attempts[job.kind]:
                     logger.exception("差事失败: id=%s kind=%s failures=%d", job.id, job.kind, failures)
-                    self._connected().fail(job.id, f"{type(error).__name__}: {error}")
+                    await self._connected().fail(job.id, f"{type(error).__name__}: {error}")
                     return
                 logger.warning("差事失败, 稍后重试: id=%s kind=%s failures=%d", job.id, job.kind, failures, exc_info=True)
             await asyncio.sleep(backoff(failures))
