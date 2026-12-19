@@ -71,7 +71,7 @@ event loop can, so timeouts are composed.
 | `await queue.submit(kind, payload)` | Persist a job, start it, and return its id. |
 | `await queue.get(id)` | Read a snapshot of a job, or `None`. |
 | `await queue.running()` | List snapshots of unfinished jobs in submission order, including interrupted ones awaiting rerun. |
-| `async with queue` | Take the database for this process, create or upgrade the tables, and rerun interrupted jobs on enter. Cancel running jobs and let go of the database on exit. |
+| `async with queue` | Create the table if missing and rerun interrupted jobs on enter. Cancel running jobs on exit. |
 | `Job` | `id`, `kind`, `payload`, `status`, `result`, `error`, `created_at`, `finished_at`. Times are UTC. |
 | `Status` | `running`, `done`, `failed`. |
 
@@ -382,9 +382,8 @@ engine the service already has; switching from SQLite to PostgreSQL is a new eng
 no other change. The driver is the service's choice, such as `aiosqlite`, `asyncpg` or
 `psycopg`.
 
-- Tables. On enter, `errand` creates `errand_jobs` and `errand_schema`, and upgrades them
-  when a newer version changes their shape. They are not part of the service's
-  migrations, so leave them out of Alembic autogenerate:
+- Table. On enter, `errand` creates `errand_jobs` if it is missing. It is not part of
+  the service's migrations, so leave it out of Alembic autogenerate:
 
   ```python
   def include_object(object, name, type_, reflected, compare_to):

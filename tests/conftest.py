@@ -16,7 +16,7 @@ async def reset(engine: AsyncEngine) -> None:
     """删掉上一个测试留下的表"""
 
     async with engine.begin() as conn:
-        await conn.execute(text("DROP TABLE IF EXISTS errand_jobs, errand_schema"))
+        await conn.execute(text("DROP TABLE IF EXISTS errand_jobs"))
 
 
 @pytest.fixture

@@ -3,12 +3,10 @@ from typing import Any, Self
 
 from sqlalchemy import (
     JSON,
-    BigInteger,
     Column,
     Connection,
     DateTime,
     Dialect,
-    Index,
     Integer,
     MetaData,
     String,
@@ -28,11 +26,6 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.types import TypeEngine
 
 from errand.job import Job, Status
-
-SCHEMA_VERSION = 1
-"""当前表结构版本, 改动表结构时递增并在 migrate 中补上升级步骤"""
-
-DIALECTS = ("sqlite", "postgresql")
 
 
 class Moment(TypeDecorator[datetime]):
@@ -65,7 +58,7 @@ metadata = MetaData()
 jobs = Table(
     "errand_jobs",
     metadata,
-    Column("seq", BigInteger().with_variant(Integer(), "sqlite"), primary_key=True, autoincrement=True),
+    Column("seq", Integer, primary_key=True),
     Column("id", String, nullable=False, unique=True),
     Column("kind", String, nullable=False),
     Column("payload", Json, nullable=False),
@@ -76,14 +69,6 @@ jobs = Table(
     Column("finished_at", Moment),
     Column("failures", Integer, nullable=False, server_default="0"),
 )
-Index(
-    "errand_jobs_running",
-    jobs.c.seq,
-    postgresql_where=jobs.c.status == Status.RUNNING.value,
-    sqlite_where=jobs.c.status == Status.RUNNING.value,
-)
-
-schema = Table("errand_schema", metadata, Column("version", Integer, nullable=False))
 
 COLUMNS = (
     jobs.c.id,
@@ -105,14 +90,12 @@ class Store:
 
     @classmethod
     async def open(cls, engine: AsyncEngine) -> Self:
-        """建表或升级表结构
+        """建表, 并迁入早期版本的 jobs 表
 
         参数
         - engine: 服务自己的异步 engine
         """
 
-        if engine.dialect.name not in DIALECTS:
-            raise ValueError(f"不支持的数据库: {engine.dialect.name}, 仅支持 {', '.join(DIALECTS)}")
         async with engine.begin() as conn:
             await conn.run_sync(migrate)
         return cls(engine)
@@ -120,9 +103,7 @@ class Store:
     async def insert(self, job: Job) -> None:
         async with self.engine.begin() as conn:
             await conn.execute(
-                insert(jobs).values(
-                    id=job.id, kind=job.kind, payload=job.payload, status=job.status.value, created_at=job.created_at
-                )
+                insert(jobs).values(id=job.id, kind=job.kind, payload=job.payload, status=job.status, created_at=job.created_at)
             )
 
     async def get(self, id: str) -> Job | None:
@@ -133,7 +114,7 @@ class Store:
     async def running(self) -> list[Job]:
         """未到终态的差事, 按提交顺序"""
 
-        query = select(*COLUMNS).where(jobs.c.status == Status.RUNNING.value).order_by(jobs.c.seq)
+        query = select(*COLUMNS).where(jobs.c.status == Status.RUNNING).order_by(jobs.c.seq)
         async with self.engine.connect() as conn:
             rows = (await conn.execute(query)).all()
         return [restore(row) for row in rows]
@@ -144,7 +125,7 @@ class Store:
         query = update(jobs).where(jobs.c.id == id)
         try:
             async with self.engine.begin() as conn:
-                await conn.execute(query.values(status=Status.DONE.value, result=result, finished_at=datetime.now(UTC)))
+                await conn.execute(query.values(status=Status.DONE, result=result, finished_at=datetime.now(UTC)))
         except StatementError as error:
             if isinstance(error.orig, TypeError | ValueError):
                 raise error.orig from error
@@ -153,7 +134,7 @@ class Store:
     async def fail(self, id: str, error: str) -> None:
         query = update(jobs).where(jobs.c.id == id)
         async with self.engine.begin() as conn:
-            await conn.execute(query.values(status=Status.FAILED.value, error=error, finished_at=datetime.now(UTC)))
+            await conn.execute(query.values(status=Status.FAILED, error=error, finished_at=datetime.now(UTC)))
 
     async def count_failure(self, id: str) -> int:
         """记下一次失败的尝试, 返回累计失败次数"""
@@ -164,22 +145,16 @@ class Store:
 
 
 def migrate(conn: Connection) -> None:
-    """建表或升级表结构, 在打开时的事务中执行"""
+    """建表, 并迁入早期版本的 jobs 表, 在打开时的事务中执行, 可重复执行"""
 
     tables = set(inspect(conn).get_table_names())
-    version = conn.scalar(select(schema.c.version)) if schema.name in tables else None
-    if version is not None:
-        if version > SCHEMA_VERSION:
-            raise RuntimeError(f"表结构版本 {version} 高于当前 errand 支持的 {SCHEMA_VERSION}, 请升级 errand")
-        return
     metadata.create_all(conn)
     if conn.dialect.name == "sqlite" and "jobs" in tables:
         adopt(conn)
-    conn.execute(insert(schema).values(version=SCHEMA_VERSION))
 
 
 def adopt(conn: Connection) -> None:
-    """把 0.5 及更早版本 SQLite 文件里的 jobs 表迁入 errand_jobs, 保留提交顺序"""
+    """把 0.5 及更早版本 SQLite 文件里的 jobs 表迁入 errand_jobs, 保留提交顺序, 不是 errand 的表则不动"""
 
     columns = {column["name"] for column in inspect(conn).get_columns("jobs")}
     if not {"id", "kind", "payload", "status", "result", "error"} <= columns:
