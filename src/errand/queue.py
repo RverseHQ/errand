@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from collections.abc import Callable, Coroutine
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Self
@@ -119,9 +120,7 @@ class Queue:
             raise
         self._open = True
         if not taken:
-            logger.info("库正被其他进程使用, 等它退出后接管未办完的差事")
-            self._mine = set()
-            self._spawn(self._take_over(), "errand-takeover")
+            self._wait_for_takeover()
         return self
 
     async def __aexit__(self, *exc_info: object) -> None:
@@ -166,6 +165,13 @@ class Queue:
                 self._start(job)
         return True
 
+    def _wait_for_takeover(self) -> None:
+        """在后台等到接管, 期间提交的差事记下来, 接管时不重跑"""
+
+        logger.info("库正被其他进程使用, 等它退出后接管未办完的差事")
+        self._mine = set()
+        self._spawn(self._take_over(), "errand-takeover")
+
     async def _take_over(self) -> None:
         try:
             while True:
@@ -181,22 +187,27 @@ class Queue:
     async def _run(self, job: Job) -> None:
         """办理一件差事直到终态, 退避期间不占并发名额"""
 
-        kind = self._kinds[job.kind]
-        slot = self._slots.get(job.kind)
+        attempts = self._kinds[job.kind].attempts
         while True:
             try:
-                if slot is None:
-                    result = await kind.handler(job)
-                else:
-                    async with slot:
-                        result = await kind.handler(job)
-                await self._connected().finish(job.id, result)
+                await self._attempt(job)
                 return
             except Exception as error:
                 failures = await self._connected().count_failure(job.id)
-                if failures >= kind.attempts:
-                    logger.exception("差事失败: id=%s kind=%s failures=%d", job.id, job.kind, failures)
-                    await self._connected().fail(job.id, f"{type(error).__name__}: {error}")
+                if failures >= attempts:
+                    await self._give_up(job, error, failures)
                     return
+
                 logger.warning("差事失败, 稍后重试: id=%s kind=%s failures=%d", job.id, job.kind, failures, exc_info=True)
             await asyncio.sleep(backoff(failures))
+
+    async def _attempt(self, job: Job) -> None:
+        """办理一次并落下结果"""
+
+        async with self._slots.get(job.kind) or nullcontext():
+            result = await self._kinds[job.kind].handler(job)
+        await self._connected().finish(job.id, result)
+
+    async def _give_up(self, job: Job, error: Exception, failures: int) -> None:
+        logger.error("差事失败: id=%s kind=%s failures=%d", job.id, job.kind, failures, exc_info=error)
+        await self._connected().fail(job.id, f"{type(error).__name__}: {error}")
