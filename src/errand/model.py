@@ -40,7 +40,7 @@ class Base(MappedAsDataclass, DeclarativeBase):
     """errand 自己的表, 不进服务的 metadata"""
 
 
-class Errand(Base):
+class JobRecord(Base):
     """errand_jobs 表里的一件差事"""
 
     __tablename__ = "errand_jobs"
