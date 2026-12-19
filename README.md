@@ -13,17 +13,20 @@ ending done or failed, and rerun from the start if it never ended. `errand`
 remembers it; it does not schedule it.
 
 `errand` is built around a small idea: work that was accepted should not disappear
-when the process does. A job is written to SQLite before it starts, runs as a task
-on the event loop you already have, and runs again from the beginning if the
-process stops first.
+when the process does. A job is written to your service's own database before it
+starts, runs as a task on the event loop you already have, and runs again from the
+beginning if the process stops first.
 
 The runtime favors a short list of guarantees over a large feature surface. There
 is no broker, no worker process, and no configuration. Capabilities are added when
 a real workload needs them, and the code is refactored then, not prepared in advance.
 
-- Small core. No runtime dependencies.
-- One file, one process. All state lives in a single SQLite database.
-- At-least-once. Interrupted jobs rerun from the start on the next launch. Side effects
+- Small core. The only runtime dependency is SQLAlchemy, which the service already uses.
+- Your database, one owner. Jobs live in an `errand_jobs` table in the database the
+  service already has, SQLite or PostgreSQL, behind the service's own `AsyncEngine`.
+  A process reruns the jobs another left unfinished only once it has taken over the
+  database, so a rolling update never runs a job twice.
+- At-least-once. Interrupted jobs rerun from the start once the next process takes over. Side effects
   a handler made before the interruption, such as a callback, happen again, so make
   them idempotent downstream, for example by keying them on the job id.
 - Failure is a result. A raised exception ends the job as `failed` once the attempts its
@@ -31,8 +34,8 @@ a real workload needs them, and the code is refactored then, not prepared in adv
   waiting 1s, 2s, 4s and so on, at most an hour. The count of failed attempts survives
   restarts, and a rerun after an interruption does not use one up.
 - JSON in, JSON out. Payloads and results are stored as JSON.
-- Event loop only. Call the queue from the thread that runs the loop.
-- Lifespan owns the connection. The database is open only inside `async with queue`.
+- Event loop only. Call the queue from the thread that runs the loop, and await it.
+- Lifespan owns the queue. It is open only inside `async with queue`.
 
 ### Scope
 
@@ -63,30 +66,17 @@ event loop can, so timeouts are composed.
 
 | API | Purpose |
 | --- | --- |
-| `Queue(path)` | Create a queue backed by a SQLite file, opened on enter. |
-| `queue.path` | The SQLite file the queue was created with. |
+| `Queue(engine)` | Create a queue that keeps its jobs in the database behind a SQLAlchemy `AsyncEngine`, SQLite or PostgreSQL, opened on enter. |
+| `queue.engine` | The engine the queue was created with. The service owns it and disposes of it. |
 | `@queue.handler(kind, concurrency=None, attempts=1)` | Register an async handler for a kind of job. With a limit, at most that many jobs of the kind run at once and the rest wait in submission order. With more than one attempt, a failed job stays `running`, backs off without holding its slot, and runs again until it succeeds or the attempts run out. |
-| `queue.submit(kind, payload)` | Persist a job, start it, and return its id. |
-| `queue.get(id)` | Read a snapshot of a job, or `None`. |
-| `queue.running()` | List snapshots of unfinished jobs in submission order, including interrupted ones awaiting rerun. |
-| `async with queue` | Open the database and rerun interrupted jobs on enter. Cancel running jobs and close the database on exit. |
+| `await queue.submit(kind, payload)` | Persist a job, start it, and return its id. |
+| `await queue.get(id)` | Read a snapshot of a job, or `None`. |
+| `await queue.running()` | List snapshots of unfinished jobs in submission order, including interrupted ones awaiting rerun. |
+| `async with queue` | Create the table if missing and accept jobs on enter. Rerun interrupted jobs once the process takes over the database, at once or, on PostgreSQL, after the previous process exits. Cancel running jobs on exit. |
 | `Job` | `id`, `kind`, `payload`, `status`, `result`, `error`, `created_at`, `finished_at`. Times are UTC. |
 | `Status` | `running`, `done`, `failed`. |
 
 ## Usage
-
-### Handlers
-
-```python
-from errand import Job, Queue
-
-queue = Queue("errand.db")
-
-
-@queue.handler("greet")
-async def greet(job: Job) -> str:
-    return f"hello {job.payload['name']}"
-```
 
 ### Submitting jobs
 
@@ -94,8 +84,9 @@ async def greet(job: Job) -> str:
 import asyncio
 
 from errand import Job, Queue, Status
+from sqlalchemy.ext.asyncio import create_async_engine
 
-queue = Queue("errand.db")
+queue = Queue(create_async_engine("sqlite+aiosqlite:///app.db"))
 
 
 @queue.handler("greet")
@@ -105,10 +96,10 @@ async def greet(job: Job) -> str:
 
 async def main() -> None:
     async with queue:
-        id = queue.submit("greet", {"name": "errand"})
-        await asyncio.sleep(0)
+        id = await queue.submit("greet", {"name": "errand"})
+        await asyncio.sleep(0.1)
 
-        job = queue.get(id)
+        job = await queue.get(id)
 
         assert job.status is Status.DONE
         assert job.result == "hello errand"
@@ -123,8 +114,9 @@ asyncio.run(main())
 import asyncio
 
 from errand import Job, Queue, Status
+from sqlalchemy.ext.asyncio import create_async_engine
 
-queue = Queue("errand.db")
+queue = Queue(create_async_engine("sqlite+aiosqlite:///app.db"))
 
 
 @queue.handler("divide")
@@ -134,10 +126,10 @@ async def divide(job: Job) -> float:
 
 async def main() -> None:
     async with queue:
-        id = queue.submit("divide", {"a": 1, "b": 0})
-        await asyncio.sleep(0)
+        id = await queue.submit("divide", {"a": 1, "b": 0})
+        await asyncio.sleep(0.1)
 
-        job = queue.get(id)
+        job = await queue.get(id)
 
         assert job.status is Status.FAILED
         assert job.error == "ZeroDivisionError: division by zero"
@@ -157,8 +149,9 @@ stays in the database as a `failed` job.
 import asyncio
 
 from errand import Job, Queue, Status
+from sqlalchemy.ext.asyncio import create_async_engine
 
-queue = Queue("errand.db")
+queue = Queue(create_async_engine("sqlite+aiosqlite:///app.db"))
 calls = 0
 
 
@@ -172,10 +165,10 @@ async def notify(job: Job) -> None:
 
 async def main() -> None:
     async with queue:
-        id = queue.submit("notify", {"answer": 42})
+        id = await queue.submit("notify", {"answer": 42})
         await asyncio.sleep(1.1)
 
-        job = queue.get(id)
+        job = await queue.get(id)
 
         assert job.status is Status.DONE
         assert calls == 2
@@ -190,8 +183,9 @@ asyncio.run(main())
 import asyncio
 
 from errand import Job, Queue, Status
+from sqlalchemy.ext.asyncio import create_async_engine
 
-queue = Queue("errand.db")
+queue = Queue(create_async_engine("sqlite+aiosqlite:///app.db"))
 
 
 @queue.handler("divide")
@@ -204,10 +198,10 @@ async def divide(job: Job) -> float | None:
 
 async def main() -> None:
     async with queue:
-        id = queue.submit("divide", {"a": 1, "b": 0})
-        await asyncio.sleep(0)
+        id = await queue.submit("divide", {"a": 1, "b": 0})
+        await asyncio.sleep(0.1)
 
-        job = queue.get(id)
+        job = await queue.get(id)
 
         assert job.status is Status.DONE
         assert job.result is None
@@ -226,8 +220,9 @@ is the service's decision.
 import asyncio
 
 from errand import Job, Queue
+from sqlalchemy.ext.asyncio import create_async_engine
 
-queue = Queue("errand.db")
+queue = Queue(create_async_engine("sqlite+aiosqlite:///app.db"))
 
 
 @queue.handler("summarize")
@@ -236,17 +231,17 @@ async def summarize(job: Job) -> str:
     return job.payload["text"][:10]
 
 
-def submit_once(payload: dict) -> str:
-    for job in queue.running():
+async def submit_once(payload: dict) -> str:
+    for job in await queue.running():
         if job.kind == "summarize" and job.payload == payload:
             return job.id
-    return queue.submit("summarize", payload)
+    return await queue.submit("summarize", payload)
 
 
 async def main() -> None:
     async with queue:
-        first = submit_once({"text": "a long document"})
-        second = submit_once({"text": "a long document"})
+        first = await submit_once({"text": "a long document"})
+        second = await submit_once({"text": "a long document"})
 
         assert first == second
 
@@ -262,8 +257,9 @@ apply to it, and the limit covers each attempt.
 import asyncio
 
 from errand import Job, Queue, Status
+from sqlalchemy.ext.asyncio import create_async_engine
 
-queue = Queue("errand.db")
+queue = Queue(create_async_engine("sqlite+aiosqlite:///app.db"))
 
 
 @queue.handler("summarize")
@@ -275,10 +271,10 @@ async def summarize(job: Job) -> str:
 
 async def main() -> None:
     async with queue:
-        id = queue.submit("summarize", {"text": "a long document"})
+        id = await queue.submit("summarize", {"text": "a long document"})
         await asyncio.sleep(0.2)
 
-        assert queue.get(id).status is Status.FAILED
+        assert (await queue.get(id)).status is Status.FAILED
 
 
 asyncio.run(main())
@@ -290,35 +286,36 @@ asyncio.run(main())
 import asyncio
 
 from errand import Job, Queue, Status
+from sqlalchemy.ext.asyncio import create_async_engine
 
 
 async def crash() -> str:
-    queue = Queue("errand.db")
+    queue = Queue(create_async_engine("sqlite+aiosqlite:///app.db"))
 
     @queue.handler("work")
     async def work(job: Job) -> None:
         await asyncio.sleep(3600)
 
     async with queue:
-        id = queue.submit("work", None)
-        await asyncio.sleep(0)
+        id = await queue.submit("work", None)
+        await asyncio.sleep(0.1)
 
-        assert queue.get(id).status is Status.RUNNING
+        assert (await queue.get(id)).status is Status.RUNNING
 
     return id
 
 
 async def restart(id: str) -> None:
-    queue = Queue("errand.db")
+    queue = Queue(create_async_engine("sqlite+aiosqlite:///app.db"))
 
     @queue.handler("work")
     async def work(job: Job) -> str:
         return "finished"
 
     async with queue:
-        await asyncio.sleep(0)
+        await asyncio.sleep(0.1)
 
-        assert queue.get(id).result == "finished"
+        assert (await queue.get(id)).result == "finished"
 
 
 asyncio.run(restart(asyncio.run(crash())))
@@ -331,8 +328,10 @@ from contextlib import asynccontextmanager
 
 from errand import Job, Queue
 from fastapi import FastAPI, HTTPException
+from sqlalchemy.ext.asyncio import create_async_engine
 
-queue = Queue("errand.db")
+engine = create_async_engine("postgresql+asyncpg://app@db/app")
+queue = Queue(engine)
 
 
 @queue.handler("summarize")
@@ -344,6 +343,7 @@ async def summarize(job: Job) -> str:
 async def lifespan(app: FastAPI):
     async with queue:
         yield
+    await engine.dispose()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -351,16 +351,49 @@ app = FastAPI(lifespan=lifespan)
 
 @app.post("/tasks")
 async def create(text: str) -> str:
-    return queue.submit("summarize", {"text": text})
+    return await queue.submit("summarize", {"text": text})
 
 
 @app.get("/tasks/{id}")
 async def read(id: str) -> Job:
-    job = queue.get(id)
+    job = await queue.get(id)
     if job is None:
         raise HTTPException(404)
     return job
 ```
+
+### Databases
+
+The queue lives in the service's database and shares its connection pool. Hand it the
+engine the service already has; switching from SQLite to PostgreSQL is a new engine and
+no other change. The driver is the service's choice, such as `aiosqlite`, `asyncpg` or
+`psycopg`.
+
+- Table. On enter, `errand` creates `errand_jobs` if it is missing. It is not part of
+  the service's migrations, so leave it out of Alembic autogenerate:
+
+  ```python
+  def include_object(object, name, type_, reflected, compare_to):
+      return not (type_ == "table" and name.startswith("errand_"))
+  ```
+
+- Takeover. Unfinished jobs are rerun only when no other process can still be running
+  them. On PostgreSQL a process takes over the database by holding a session-level
+  advisory lock, on a connection of its own from the pool, and pg releases it when that
+  connection closes, even on a crash. A process that starts while the previous one is
+  still alive, as in a rolling update, accepts and runs new jobs at once, tries the lock
+  every second, and reruns what the previous one left once it exits. During the overlap
+  each process applies the concurrency limits on its own.
+- At most two processes. A takeover reruns every unfinished job that is not its own, so
+  at most an old and a new process may overlap. More replicas would need jobs owned one
+  by one, which `errand` does not have.
+- Session pooling. The lock lives in a session, so connect directly or through a
+  session-mode pooler, not a transaction-mode one such as PgBouncer in that mode.
+- SQLite. A process takes over on enter, so run one process per file.
+- Upgrading from 0.5. Stop the service and run `uv run scripts/adopt_jobs.py errand.db`
+  from a checkout of this repository once. It moves the `jobs` table of the old file into
+  `errand_jobs`. Then point an engine at the file, for example
+  `sqlite+aiosqlite:///errand.db`. The queue itself does not read the old table.
 
 ## Roadmap
 
@@ -368,7 +401,7 @@ Added when a real workload needs them, not before.
 
 Execution:
 
-- a file lock that enforces one process per database
+- a file lock that enforces one process per SQLite database
 
 Submission:
 

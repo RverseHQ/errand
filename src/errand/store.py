@@ -1,110 +1,87 @@
-import json
-import sqlite3
 from datetime import UTC, datetime
-from pathlib import Path
-from typing import Any
+from typing import Any, Self
+
+from sqlalchemy import select, text, update
+from sqlalchemy.exc import StatementError
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, async_sessionmaker
 
 from errand.job import Job, Status
+from errand.model import Base, JobRecord
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS jobs (
-    id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    status TEXT NOT NULL,
-    result TEXT,
-    error TEXT,
-    created_at TEXT,
-    finished_at TEXT,
-    failures INTEGER NOT NULL DEFAULT 0
-)
-"""
-
-ADDED = {"created_at": "TEXT", "finished_at": "TEXT", "failures": "INTEGER NOT NULL DEFAULT 0"}
-"""早期版本的表缺少的列及其定义, 打开时补上"""
-
-COLUMNS = "id, kind, payload, status, result, error, created_at, finished_at"
+LOCK = text("SELECT pg_try_advisory_lock(hashtext('errand.' || current_schema()))")
+"""按 schema 区分的会话级锁"""
 
 
 class Store:
-    """差事的 SQLite 持久化
+    """差事在服务数据库中的持久化"""
 
-    参数
-    - path: SQLite 数据库文件路径
-    """
+    def __init__(self, engine: AsyncEngine, lock: AsyncConnection | None) -> None:
+        self.sessions = async_sessionmaker(engine)
+        self.lock = lock
+        """PostgreSQL 上持锁的专用连接"""
 
-    def __init__(self, path: str | Path) -> None:
-        self.db = sqlite3.connect(path, isolation_level=None)
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute(SCHEMA)
-        columns = {row[1] for row in self.db.execute("PRAGMA table_info(jobs)")}
-        for column, definition in ADDED.items():
-            if column not in columns:
-                self.db.execute(f"ALTER TABLE jobs ADD COLUMN {column} {definition}")
+    @classmethod
+    async def open(cls, engine: AsyncEngine) -> Self:
+        """建表, PostgreSQL 上另占一个连接用于持锁"""
 
-    def close(self) -> None:
-        self.db.close()
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        return cls(engine, await engine.connect() if engine.dialect.name == "postgresql" else None)
 
-    def insert(self, job: Job) -> None:
-        self.db.execute(
-            "INSERT INTO jobs (id, kind, payload, status, created_at) VALUES (?, ?, ?, ?, ?)",
-            (job.id, job.kind, dumps(job.payload), job.status, stamp(job.created_at)),
-        )
+    async def take(self) -> bool:
+        """尝试接管库, 已被其他活着的进程接管时返回 False, SQLite 上总是成功"""
 
-    def get(self, id: str) -> Job | None:
-        row = self.db.execute(f"SELECT {COLUMNS} FROM jobs WHERE id = ?", (id,)).fetchone()
-        return None if row is None else restore(row)
+        if self.lock is None:
+            return True
 
-    def running(self) -> list[Job]:
-        """未到终态的差事, 按提交顺序"""
+        taken = await self.lock.scalar(LOCK)
+        await self.lock.commit()
+        return bool(taken)
 
-        rows = self.db.execute(f"SELECT {COLUMNS} FROM jobs WHERE status = ? ORDER BY rowid", (Status.RUNNING,))
-        return [restore(row) for row in rows]
+    async def close(self) -> None:
+        """废弃持锁的连接, 还回连接池的话锁会留在那个连接上"""
 
-    def finish(self, id: str, result: Any) -> None:
-        self.db.execute(
-            "UPDATE jobs SET status = ?, result = ?, finished_at = ? WHERE id = ?",
-            (Status.DONE, dumps(result), stamp(datetime.now(UTC)), id),
-        )
+        if self.lock is not None:
+            await self.lock.invalidate()
+            await self.lock.close()
 
-    def fail(self, id: str, error: str) -> None:
-        self.db.execute(
-            "UPDATE jobs SET status = ?, error = ?, finished_at = ? WHERE id = ?",
-            (Status.FAILED, error, stamp(datetime.now(UTC)), id),
-        )
+    async def insert(self, job: Job) -> None:
+        record = JobRecord(id=job.id, kind=job.kind, payload=job.payload, status=job.status, created_at=job.created_at)
+        async with self.sessions.begin() as session:
+            session.add(record)
 
-    def count_failure(self, id: str) -> int:
-        """记下一次失败的尝试, 返回累计失败次数"""
+    async def get(self, id: str) -> Job | None:
+        async with self.sessions() as session:
+            record = await session.scalar(select(JobRecord).where(JobRecord.id == id))
+        return None if record is None else record.snapshot()
 
-        (failures,) = self.db.execute(
-            "UPDATE jobs SET failures = failures + 1 WHERE id = ? RETURNING failures", (id,)
-        ).fetchone()
-        return failures
+    async def running(self) -> list[Job]:
+        query = select(JobRecord).where(JobRecord.status == Status.RUNNING).order_by(JobRecord.seq)
+        async with self.sessions() as session:
+            records = (await session.scalars(query)).all()
+        return [record.snapshot() for record in records]
 
+    async def finish(self, id: str, result: Any) -> None:
+        """结果无法编码成 JSON 时抛出原始的编码异常"""
 
-def restore(row: tuple[Any, ...]) -> Job:
-    """把一行记录还原成差事"""
+        query = update(JobRecord).where(JobRecord.id == id)
+        try:
+            async with self.sessions.begin() as session:
+                await session.execute(query.values(status=Status.DONE, result=result, finished_at=datetime.now(UTC)))
+        except StatementError as error:
+            if isinstance(error.orig, TypeError | ValueError):
+                raise error.orig from error
+            raise
 
-    id, kind, payload, status, result, error, created_at, finished_at = row
-    return Job(
-        id,
-        kind,
-        json.loads(payload),
-        Status(status),
-        None if result is None else json.loads(result),
-        error,
-        parse(created_at),
-        parse(finished_at),
-    )
+    async def fail(self, id: str, error: str) -> None:
+        query = update(JobRecord).where(JobRecord.id == id)
+        async with self.sessions.begin() as session:
+            await session.execute(query.values(status=Status.FAILED, error=error, finished_at=datetime.now(UTC)))
 
+    async def count_failure(self, id: str) -> int:
+        """记一次失败, 返回累计次数"""
 
-def dumps(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False)
-
-
-def stamp(at: datetime | None) -> str | None:
-    return None if at is None else at.isoformat()
-
-
-def parse(at: str | None) -> datetime | None:
-    return None if at is None else datetime.fromisoformat(at)
+        failures = JobRecord.failures + 1
+        query = update(JobRecord).where(JobRecord.id == id).values(failures=failures).returning(JobRecord.failures)
+        async with self.sessions.begin() as session:
+            return (await session.execute(query)).scalar_one()
