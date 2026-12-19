@@ -110,6 +110,7 @@ class Store:
 
         if self.lock is None:
             return True
+
         taken = await self.lock.scalar(LOCK)
         await self.lock.commit()
         return bool(taken)
@@ -170,6 +171,7 @@ def migrate(conn: Connection) -> None:
 
     tables = set(inspect(conn).get_table_names())
     metadata.create_all(conn)
+
     if conn.dialect.name == "sqlite" and "jobs" in tables:
         adopt(conn)
 
@@ -180,6 +182,7 @@ def adopt(conn: Connection) -> None:
     columns = {column["name"] for column in inspect(conn).get_columns("jobs")}
     if not {"id", "kind", "payload", "status", "result", "error"} <= columns:
         return
+
     created_at = "created_at" if "created_at" in columns else "NULL"
     finished_at = "finished_at" if "finished_at" in columns else "NULL"
     failures = "failures" if "failures" in columns else "0"
