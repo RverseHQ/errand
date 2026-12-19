@@ -381,9 +381,10 @@ no other change. The driver is the service's choice, such as `aiosqlite`, `async
   them. On PostgreSQL a process takes over the database by holding a session-level
   advisory lock, on a connection of its own from the pool, and pg releases it when that
   connection closes, even on a crash. A process that starts while the previous one is
-  still alive, as in a rolling update, accepts and runs new jobs at once, tries the lock
-  every second, and reruns what the previous one left once it exits. During the overlap
-  each process applies the concurrency limits on its own.
+  still alive, as in a rolling update, accepts and runs new jobs at once, waits for the
+  lock in the background, and reruns unfinished jobs from the previous process once
+  it acquires the lock. During the overlap each process applies the concurrency
+  limits on its own.
 - At most two processes. A takeover reruns every unfinished job that is not its own, so
   at most an old and a new process may overlap. More replicas would need jobs owned one
   by one, which `errand` does not have.

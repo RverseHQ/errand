@@ -14,9 +14,6 @@ from errand.store import Store
 
 logger = logging.getLogger("errand")
 
-TAKEOVER_INTERVAL = 1
-"""没能接管时重试的间隔秒数"""
-
 
 def backoff(failures: int) -> float:
     """累计失败 n 次后, 重试前等待的秒数"""
@@ -117,14 +114,15 @@ class Queue:
             name: asyncio.Semaphore(kind.concurrency) for name, kind in self._kinds.items() if kind.concurrency is not None
         }
         try:
-            taken = await self._recover()
+            if await store.try_take():
+                await self._recover()
+            else:
+                self._wait_for_takeover()
         except BaseException:
             self._store = None
             await store.close()
             raise
         self._open = True
-        if not taken:
-            self._wait_for_takeover()
         return self
 
     async def __aexit__(self, *exc_info: object) -> None:
@@ -155,19 +153,14 @@ class Queue:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def _recover(self) -> bool:
-        """接管库并重跑未办完的差事, 库还被其他进程占着时返回 False"""
+    async def _recover(self) -> None:
+        """接管后重跑其他进程留下的差事"""
 
-        store = self._connected()
-        if not await store.take():
-            return False
-
-        interrupted = await store.running()
+        interrupted = await self._connected().running()
         mine, self._mine = self._mine or set(), None
         for job in interrupted:
             if job.id not in mine:
                 self._start(job)
-        return True
 
     def _wait_for_takeover(self) -> None:
         """在后台等到接管, 期间提交的差事记下来, 接管时不重跑"""
@@ -178,10 +171,8 @@ class Queue:
 
     async def _take_over(self) -> None:
         try:
-            while True:
-                if await self._recover():
-                    break
-                await asyncio.sleep(TAKEOVER_INTERVAL)
+            await self._connected().take()
+            await self._recover()
         except Exception:
             logger.exception("接管失败, 未办完的差事要等下次启动才会重跑")
             self._mine = None
