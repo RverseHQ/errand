@@ -16,11 +16,11 @@ const FALLBACK = {
   "ro.waiting": "waiting",
   "ro.done": "done",
   "ro.failed": "failed",
-  "ro.left": "still running in errand.db",
+  "ro.left": "still running in errand_jobs",
   "ro.refused": "closed · submit raises RuntimeError",
   "ro.full": "drawer full · close the lever, then R",
-  "ro.fresh": "fresh errand.db",
-  "ro.busy": "close the queue before a fresh file",
+  "ro.fresh": "empty errand_jobs",
+  "ro.busy": "close the queue before emptying the table",
 };
 
 const stage = document.querySelector(".iso-stage");

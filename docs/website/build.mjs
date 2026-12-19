@@ -122,7 +122,7 @@ function drawer() {
     `<path class="ed-well" d="${flat(holder[0], holder[1], holder[2], holder[3], 1)}"/>`,
     L(flat(holder[0], holder[1], holder[2], holder[3], 1), { tone: "lo" }),
     L(flat(holder[0] + 1.2, holder[1] + 1.2, holder[2] - 1.2, holder[3] - 1.2, 0.6), { tone: "faint" }),
-    `<text class="iso-face-text" data-tone="hi" x="${(holder[0] + holder[2]) / 2}" y="${-(holder[1] + 2.9)}" font-size="3.6" text-anchor="middle">errand.db</text>`,
+    `<text class="iso-face-text" data-tone="hi" x="${(holder[0] + holder[2]) / 2}" y="${-(holder[1] + 2.9)}" font-size="3.3" text-anchor="middle">errand_jobs</text>`,
     `</g>`,
   );
   out.push(D([at([holder[0] - 1.8, face, 17]), at([holder[2] + 1.8, face, 17])], { size: 0.45 }));
@@ -289,7 +289,7 @@ const svg = k.figureSvg({
   width: WIDTH,
   height: HEIGHT,
   label:
-    "A dispatch desk that stands for errand. A card-file drawer labelled errand.db holds one index card per job, filed in submission order; a raised flag on a card means the job is running. A dispatcher beside the drawer sends a token for each filed card onto one of two lanes: the summarize lane passes a sluice gate with two pockets, the greet lane has no gate. A lever in front opens and closes the queue, and a flywheel turns while the event loop runs.",
+    "A dispatch desk that stands for errand. A card-file drawer labelled errand_jobs holds one index card per job, filed in submission order; a raised flag on a card means the job is running. A dispatcher beside the drawer sends a token for each filed card onto one of two lanes: the summarize lane passes a sluice gate with two pockets, the greet lane has no gate. A lever in front opens and closes the queue, and a flywheel turns while the event loop runs.",
   body: [
     plate(),
     `<g data-hit="drawer">${drawer()}</g>`,
@@ -342,7 +342,7 @@ const figure = `<figure class="iso-figure iso">
       <span class="iso-plate-corner" data-corner="hint" data-i18n="fig.hint">Click a lane · pull the lever</span>
       <span class="iso-plate-corner" data-corner="readout" data-readout>open · 0 running</span>
     </div>
-    <div class="iso-stage" tabindex="0" role="group" aria-label="The dispatch desk. Press 1 or A to submit a summarize job, 2 or B for a greet job, F for a greet job that fails, Space to pull the lever, R to start a fresh database while closed." data-i18n-aria="fig.aria">${svg}<span class="ed-sr" role="status" aria-live="polite" data-status></span></div>
+    <div class="iso-stage" tabindex="0" role="group" aria-label="The dispatch desk. Press 1 or A to submit a summarize job, 2 or B for a greet job, F for a greet job that fails, Space to pull the lever, R to empty the table while closed." data-i18n-aria="fig.aria">${svg}<span class="ed-sr" role="status" aria-live="polite" data-status></span></div>
   </div>
   <figcaption class="iso-legend">
     <span class="iso-keys">${keys.map(([mark, key]) => `<span class="iso-key">${swatch(mark)}<span data-i18n="${key}"></span></span>`).join("")}</span>

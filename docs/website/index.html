@@ -6,12 +6,12 @@
     <title>errand - Minimal durable task queue for Python</title>
     <meta
       name="description"
-      content="A durable in-process task queue for Python. Jobs are written to SQLite before they start and rerun from the beginning if the process stops first."
+      content="A durable in-process task queue for Python. Jobs are written to your service's own database before they start and rerun from the beginning if the process stops first."
     >
     <meta property="og:title" content="errand - Minimal durable task queue for Python">
     <meta
       property="og:description"
-      content="Persist, run, recover. One SQLite file, one process, no broker. No runtime dependencies."
+      content="Persist, run, recover. Your own database, SQLite or PostgreSQL, and no broker. One dependency, SQLAlchemy."
     >
     <meta property="og:type" content="website">
     <style>
@@ -477,8 +477,9 @@
         <!-- {{figure}} -->
         <div class="code-wrap">
           <pre class="code-block"><code>from errand import Job, Queue
+from sqlalchemy.ext.asyncio import create_async_engine
 
-queue = Queue("errand.db")
+queue = Queue(create_async_engine("sqlite+aiosqlite:///app.db"))
 
 
 @queue.handler("summarize", concurrency=2)
@@ -518,8 +519,9 @@ async def greet(job: Job) -&gt; str:
           <pre class="code-block"><code>import asyncio
 
 from errand import Job, Queue, Status
+from sqlalchemy.ext.asyncio import create_async_engine
 
-queue = Queue("errand.db")
+queue = Queue(create_async_engine("sqlite+aiosqlite:///app.db"))
 
 
 @queue.handler("greet")
@@ -529,10 +531,10 @@ async def greet(job: Job) -&gt; str:
 
 async def main() -&gt; None:
     async with queue:
-        id = queue.submit("greet", {"name": "errand"})
-        await asyncio.sleep(0)
+        id = await queue.submit("greet", {"name": "errand"})
+        await asyncio.sleep(0.1)
 
-        job = queue.get(id)
+        job = await queue.get(id)
 
         assert job.status is Status.DONE
         assert job.result == "hello errand"
@@ -554,10 +556,10 @@ async def divide(job: Job) -&gt; float:
 
 
 async with queue:
-    id = queue.submit("divide", {"a": 1, "b": 0})
-    await asyncio.sleep(0)
+    id = await queue.submit("divide", {"a": 1, "b": 0})
+    await asyncio.sleep(0.1)
 
-    job = queue.get(id)
+    job = await queue.get(id)
 
     assert job.status is Status.FAILED
     assert job.error == "ZeroDivisionError: division by zero"</code></pre>
@@ -573,32 +575,32 @@ async with queue:
         </div>
         <div class="code-wrap">
           <pre class="code-block"><code>async def crash() -&gt; str:
-    queue = Queue("errand.db")
+    queue = Queue(create_async_engine("sqlite+aiosqlite:///app.db"))
 
     @queue.handler("work")
     async def work(job: Job) -&gt; None:
         await asyncio.sleep(3600)
 
     async with queue:
-        id = queue.submit("work", None)
-        await asyncio.sleep(0)
+        id = await queue.submit("work", None)
+        await asyncio.sleep(0.1)
 
-        assert queue.get(id).status is Status.RUNNING
+        assert (await queue.get(id)).status is Status.RUNNING
 
     return id
 
 
 async def restart(id: str) -&gt; None:
-    queue = Queue("errand.db")
+    queue = Queue(create_async_engine("sqlite+aiosqlite:///app.db"))
 
     @queue.handler("work")
     async def work(job: Job) -&gt; str:
         return "finished"
 
     async with queue:
-        await asyncio.sleep(0)
+        await asyncio.sleep(0.1)
 
-        assert queue.get(id).result == "finished"
+        assert (await queue.get(id)).result == "finished"
 
 
 asyncio.run(restart(asyncio.run(crash())))</code></pre>
@@ -613,11 +615,11 @@ asyncio.run(restart(asyncio.run(crash())))</code></pre>
           <p data-i18n-html="compose.copy2"></p>
         </div>
         <div class="code-wrap">
-          <pre class="code-block"><code>def submit_once(payload: dict) -&gt; str:
-    for job in queue.running():
+          <pre class="code-block"><code>async def submit_once(payload: dict) -&gt; str:
+    for job in await queue.running():
         if job.kind == "summarize" and job.payload == payload:
             return job.id
-    return queue.submit("summarize", payload)
+    return await queue.submit("summarize", payload)
 
 
 @queue.handler("summarize", attempts=3)
@@ -642,7 +644,7 @@ async def summarize(job: Job) -&gt; str:
           </thead>
           <tbody>
             <tr>
-              <td><span class="ic">Queue(path)</span></td>
+              <td><span class="ic">Queue(engine)</span></td>
               <td data-i18n="api.table.queue"></td>
             </tr>
             <tr>
@@ -650,15 +652,15 @@ async def summarize(job: Job) -&gt; str:
               <td data-i18n="api.table.handler"></td>
             </tr>
             <tr>
-              <td><span class="ic">queue.submit(kind, payload)</span></td>
+              <td><span class="ic">await queue.submit(kind, payload)</span></td>
               <td data-i18n="api.table.submit"></td>
             </tr>
             <tr>
-              <td><span class="ic">queue.get(id)</span></td>
+              <td><span class="ic">await queue.get(id)</span></td>
               <td data-i18n="api.table.get"></td>
             </tr>
             <tr>
-              <td><span class="ic">queue.running()</span></td>
+              <td><span class="ic">await queue.running()</span></td>
               <td data-i18n="api.table.running"></td>
             </tr>
             <tr>
@@ -694,12 +696,12 @@ app = FastAPI(lifespan=lifespan)
 
 @app.post("/tasks")
 async def create(text: str) -&gt; str:
-    return queue.submit("summarize", {"text": text})
+    return await queue.submit("summarize", {"text": text})
 
 
 @app.get("/tasks/{id}")
 async def read(id: str) -&gt; Job:
-    job = queue.get(id)
+    job = await queue.get(id)
     if job is None:
         raise HTTPException(404)
     return job</code></pre>
