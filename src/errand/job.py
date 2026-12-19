@@ -20,11 +20,14 @@ class Job:
     id: str
     kind: str
     payload: Any
+    """提交时的 JSON 输入"""
     status: Status = Status.RUNNING
     result: Any = None
+    """办成后处理函数的 JSON 返回值"""
     error: str | None = None
+    """失败时的异常描述"""
     created_at: datetime | None = None
-    """UTC, 加入时间戳之前的旧差事为空"""
+    """受理时间, UTC, 加入时间戳之前的旧差事为空"""
     finished_at: datetime | None = None
     """进入终态的时间, UTC"""
 

@@ -3,7 +3,7 @@ from typing import Any
 
 from sqlalchemy import JSON, DateTime, Dialect, String, Text, TypeDecorator
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, MappedAsDataclass, mapped_column
 from sqlalchemy.types import TypeEngine
 
 from errand.job import Job, Status
@@ -36,7 +36,7 @@ class Moment(TypeDecorator[datetime]):
 Json = JSON().with_variant(JSONB(), "postgresql")
 
 
-class Base(DeclarativeBase):
+class Base(MappedAsDataclass, DeclarativeBase):
     """errand 自己的表, 不进服务的 metadata"""
 
 
@@ -45,17 +45,26 @@ class JobRow(Base):
 
     __tablename__ = "errand_jobs"
 
-    seq: Mapped[int] = mapped_column(primary_key=True)
-    """提交顺序"""
+    seq: Mapped[int] = mapped_column(primary_key=True, init=False)
+    """自增主键, 即提交顺序"""
     id: Mapped[str] = mapped_column(unique=True)
+    """对外的差事标识"""
     kind: Mapped[str]
+    """差事类型, 决定由哪个处理函数办理"""
     payload: Mapped[Any] = mapped_column(Json, nullable=False)
+    """提交时的 JSON 输入"""
     status: Mapped[str]
-    result: Mapped[Any] = mapped_column(Json, nullable=True)
-    error: Mapped[str | None] = mapped_column(Text)
+    """Status 的取值"""
+    result: Mapped[Any] = mapped_column(Json, nullable=True, init=False)
+    """办成后处理函数的 JSON 返回值"""
+    error: Mapped[str | None] = mapped_column(Text, init=False)
+    """失败时的异常描述"""
     created_at: Mapped[datetime | None] = mapped_column(Moment)
-    finished_at: Mapped[datetime | None] = mapped_column(Moment)
-    failures: Mapped[int] = mapped_column(server_default="0")
+    """受理时间, 加入时间戳之前的旧差事为空"""
+    finished_at: Mapped[datetime | None] = mapped_column(Moment, init=False)
+    """进入终态的时间"""
+    failures: Mapped[int] = mapped_column(server_default="0", init=False)
+    """累计失败的尝试次数"""
 
     def snapshot(self) -> Job:
         return Job(
