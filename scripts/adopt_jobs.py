@@ -10,17 +10,11 @@ from pathlib import Path
 
 from sqlalchemy import create_engine, inspect, text
 
-from errand.store import metadata
+from errand.model import metadata
 
 
 def adopt(path: Path) -> int:
-    """迁入旧表并删掉它, 保留提交顺序, 返回迁入的件数
-
-    在一个事务里完成, 中途失败时旧表原样保留, 可以重新执行, 已经迁完的文件再执行时什么都不做
-
-    参数
-    - path: 0.5 及更早版本的 SQLite 文件
-    """
+    """迁入旧表并删掉它, 保留提交顺序, 返回迁入的件数, 可重复执行"""
 
     if not path.is_file():
         raise SystemExit(f"文件不存在: {path}")
