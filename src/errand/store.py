@@ -1,9 +1,12 @@
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any, Self
+from weakref import WeakKeyDictionary
 
-from sqlalchemy import select, text, update
+from sqlalchemy import event, inspect, select, text, update
 from sqlalchemy.exc import StatementError
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.orm import Session, SessionTransaction
 
 from errand.job import Job, Status
 from errand.model import Base, JobRecord
@@ -19,6 +22,8 @@ class Store:
         self.sessions = async_sessionmaker(engine)
         self.lock = lock
         """PostgreSQL 上持锁的专用连接"""
+        self.uncommitted: WeakKeyDictionary[Session, list[tuple[JobRecord, Callable[[], None]]]] = WeakKeyDictionary()
+        """业务事务里还没提交的差事和提交后的回调, 有键即已监听该会话"""
 
     @classmethod
     async def open(cls, engine: AsyncEngine) -> Self:
@@ -55,9 +60,37 @@ class Store:
             await self.lock.close()
 
     async def insert(self, job: Job) -> None:
-        record = JobRecord(id=job.id, kind=job.kind, payload=job.payload, status=job.status, created_at=job.created_at)
         async with self.sessions.begin() as session:
-            session.add(record)
+            session.add(JobRecord.of(job))
+
+    def insert_in(self, session: AsyncSession, job: Job, on_commit: Callable[[Job], None]) -> None:
+        """写进业务事务, 最外层提交后回调, 回滚则不回调"""
+
+        record = JobRecord.of(job)
+        session.add(record)
+
+        target = session.sync_session
+        if target not in self.uncommitted:
+            self.uncommitted[target] = []
+            event.listen(target, "after_commit", self.notify_committed)
+            event.listen(target, "after_transaction_end", self.forget_ended)
+        self.uncommitted[target].append((record, lambda: on_commit(job)))
+
+    def notify_committed(self, session: Session) -> None:
+        # 释放 savepoint 也会触发, 那时外层事务还没提交
+        if session.in_nested_transaction():
+            return
+
+        for record, notify in self.uncommitted[session]:
+            # 随 savepoint 回滚的记录会变回 transient
+            if not inspect(record).transient:
+                notify()
+
+    def forget_ended(self, session: Session, transaction: SessionTransaction) -> None:
+        """会话复用时, 不再回调上个事务的差事"""
+
+        if transaction.parent is None:
+            self.uncommitted[session].clear()
 
     async def get(self, id: str) -> Job | None:
         async with self.sessions() as session:

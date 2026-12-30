@@ -3,7 +3,7 @@ from datetime import UTC
 
 import pytest
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from errand import Job, Queue, Status
@@ -166,6 +166,63 @@ def test_rejects_submit_outside_lifespan_and_unknown_kind(engine: AsyncEngine) -
         async with queue:
             with pytest.raises(KeyError):
                 await queue.submit("nope", None)
+
+    asyncio.run(main())
+
+
+def test_session_jobs_start_only_after_outermost_commit(engine: AsyncEngine) -> None:
+    queue = Queue(engine)
+    runs: list[str] = []
+
+    @queue.handler("echo")
+    async def echo(job: Job) -> None:
+        runs.append(job.payload)
+
+    async def main() -> None:
+        async with queue, AsyncSession(engine) as session:
+            await queue.submit("echo", "rolled back", session=session)
+            await session.rollback()
+            await queue.submit("echo", "closed", session=session)
+            await session.close()
+
+            kept = await queue.submit("echo", "kept", session=session)
+            async with session.begin_nested():
+                released = await queue.submit("echo", "released", session=session)
+            async with session.begin_nested() as savepoint:
+                await queue.submit("echo", "savepoint rolled back", session=session)
+                await savepoint.rollback()
+            await asyncio.sleep(0.05)
+            assert runs == []
+
+            await session.commit()
+            await settle(queue, kept)
+            await settle(queue, released)
+            await session.commit()
+            await asyncio.sleep(0.05)
+            assert runs == ["kept", "released"]
+
+    asyncio.run(main())
+
+
+def test_session_commit_after_exit_leaves_the_job_for_next_start(engine: AsyncEngine) -> None:
+    queue = Queue(engine)
+    runs: list[str] = []
+
+    @queue.handler("echo")
+    async def echo(job: Job) -> None:
+        runs.append(job.id)
+
+    async def main() -> None:
+        async with AsyncSession(engine) as session:
+            async with queue:
+                id = await queue.submit("echo", None, session=session)
+            await session.commit()
+            await asyncio.sleep(0.05)
+            assert runs == []
+
+            async with queue:
+                await settle(queue, id)
+            assert runs == [id]
 
     asyncio.run(main())
 

@@ -69,7 +69,7 @@ event loop can, so timeouts are composed.
 | `Queue(engine)` | Create a queue that keeps its jobs in the database behind a SQLAlchemy `AsyncEngine`, SQLite or PostgreSQL, opened on enter. |
 | `queue.engine` | The engine the queue was created with. The service owns it and disposes of it. |
 | `@queue.handler(kind, concurrency=None, attempts=1)` | Register an async handler for a kind of job. With a limit, at most that many jobs of the kind run at once and the rest wait in submission order. With more than one attempt, a failed job stays `running`, backs off without holding its slot, and runs again until it succeeds or the attempts run out. |
-| `await queue.submit(kind, payload)` | Persist a job, start it, and return its id. |
+| `await queue.submit(kind, payload, session=None)` | Persist a job, start it, and return its id. With an `AsyncSession`, the job is written in that session's transaction and starts once it commits. |
 | `await queue.get(id)` | Read a snapshot of a job, or `None`. |
 | `await queue.running()` | List snapshots of unfinished jobs in submission order, including interrupted ones awaiting rerun. |
 | `async with queue` | Create the table if missing and accept jobs on enter. Rerun interrupted jobs once the process takes over the database, at once or, on PostgreSQL, after the previous process exits. Cancel running jobs on exit. |
@@ -209,6 +209,54 @@ async def main() -> None:
 
 asyncio.run(main())
 ```
+
+### Submitting in a transaction
+
+Pass the service's own `AsyncSession` to write a job together with the business rows
+that refer to it. The job starts only after the outermost transaction commits, so its
+handler always finds those rows, and a rollback, including one to a savepoint, leaves
+no job behind.
+
+```python
+import asyncio
+
+from errand import Job, Queue
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+
+engine = create_async_engine("sqlite+aiosqlite:///app.db")
+queue = Queue(engine)
+
+
+@queue.handler("analyze")
+async def analyze(job: Job) -> None:
+    async with AsyncSession(engine) as session, session.begin():
+        await session.execute(
+            text("UPDATE tickets SET result = 'ok' WHERE id = :id AND job_id = :job_id"),
+            {"id": job.payload["ticket"], "job_id": job.id},
+        )
+
+
+async def main() -> None:
+    async with engine.begin() as conn:
+        await conn.execute(text("CREATE TABLE tickets (id INTEGER, job_id TEXT, result TEXT)"))
+
+    async with queue:
+        async with AsyncSession(engine) as session, session.begin():
+            id = await queue.submit("analyze", {"ticket": 1}, session=session)
+            await session.execute(text("INSERT INTO tickets VALUES (1, :id, NULL)"), {"id": id})
+        await asyncio.sleep(0.1)
+
+        async with AsyncSession(engine) as session:
+            assert await session.scalar(text("SELECT result FROM tickets")) == "ok"
+
+
+asyncio.run(main())
+```
+
+The session must connect to the queue's database, and the service commits it. Until
+then `queue.get(id)` returns `None`. The job is written when the session flushes, so a
+payload that is not JSON fails there rather than in `submit`.
 
 ### Composing primitives
 

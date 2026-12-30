@@ -1,5 +1,5 @@
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Self
 
 from sqlalchemy import JSON, DateTime, Dialect, String, Text, TypeDecorator
 from sqlalchemy.dialects.postgresql import JSONB
@@ -65,6 +65,10 @@ class JobRecord(Base):
     """进入终态的时间"""
     failures: Mapped[int] = mapped_column(server_default="0", init=False)
     """累计失败的尝试次数"""
+
+    @classmethod
+    def of(cls, job: Job) -> Self:
+        return cls(id=job.id, kind=job.kind, payload=job.payload, status=job.status, created_at=job.created_at)
 
     def snapshot(self) -> Job:
         return Job(

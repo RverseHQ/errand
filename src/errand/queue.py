@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from typing import Any, Self
 from uuid import uuid4
 
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from errand.job import Handler, Job
 from errand.store import Store
@@ -72,12 +72,13 @@ class Queue:
 
         return register
 
-    async def submit(self, kind: str, payload: Any) -> str:
+    async def submit(self, kind: str, payload: Any, session: AsyncSession | None = None) -> str:
         """提交一件差事并返回它的标识
 
         参数
         - kind: 已注册的差事类型
         - payload: 可 JSON 序列化的输入
+        - session: 连着同一个库的业务会话, 差事写进它的事务, 提交后才起跑, 回滚则不存在, 为空时立刻落盘起跑
         """
 
         if not self._open:
@@ -90,8 +91,12 @@ class Queue:
         if self._mine is not None:
             self._mine.add(job.id)
 
-        await self._connected().insert(job)
-        self._start(job)
+        if session is None:
+            await self._connected().insert(job)
+            self._start(job)
+        else:
+            self._connected().insert_in(session, job, on_commit=self._start_committed)
+
         return job.id
 
     async def get(self, id: str) -> Job | None:
@@ -113,6 +118,7 @@ class Queue:
         self._slots = {
             name: asyncio.Semaphore(kind.concurrency) for name, kind in self._kinds.items() if kind.concurrency is not None
         }
+
         try:
             if await store.try_take():
                 await self._recover()
@@ -122,6 +128,7 @@ class Queue:
             self._store = None
             await store.close()
             raise
+
         self._open = True
         return self
 
@@ -142,6 +149,12 @@ class Queue:
         if self._store is None:
             raise RuntimeError("队列未启动")
         return self._store
+
+    def _start_committed(self, job: Job) -> None:
+        """业务事务提交时队列可能已关闭, 那就留给下次启动"""
+
+        if self._open:
+            self._start(job)
 
     def _start(self, job: Job) -> None:
         self._spawn(self._run(job), f"errand-{job.kind}-{job.id}")
