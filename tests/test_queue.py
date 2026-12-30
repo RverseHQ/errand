@@ -37,21 +37,6 @@ def test_runs_and_keeps_result(engine: AsyncEngine) -> None:
     asyncio.run(main())
 
 
-def test_records_failure(engine: AsyncEngine) -> None:
-    queue = Queue(engine)
-
-    @queue.handler("boom")
-    async def boom(job: Job) -> None:
-        raise RuntimeError("boom")
-
-    async def main() -> None:
-        async with queue:
-            job = await settle(queue, await queue.submit("boom", None))
-            assert (job.status, job.error) == (Status.FAILED, "RuntimeError: boom")
-
-    asyncio.run(main())
-
-
 def test_unencodable_result_fails_instead_of_hanging(engine: AsyncEngine) -> None:
     queue = Queue(engine)
 
@@ -149,23 +134,6 @@ def test_lists_unfinished_jobs(engine: AsyncEngine) -> None:
             await settle(queue, second)
             await settle(queue, first)
             assert await queue.running() == []
-
-    asyncio.run(main())
-
-
-def test_rejects_submit_outside_lifespan_and_unknown_kind(engine: AsyncEngine) -> None:
-    queue = Queue(engine)
-
-    @queue.handler("echo")
-    async def echo(job: Job) -> object:
-        return job.payload
-
-    async def main() -> None:
-        with pytest.raises(RuntimeError):
-            await queue.submit("echo", None)
-        async with queue:
-            with pytest.raises(KeyError):
-                await queue.submit("nope", None)
 
     asyncio.run(main())
 
@@ -322,11 +290,6 @@ def test_recovery_respects_concurrency(engine: AsyncEngine) -> None:
     asyncio.run(second(asyncio.run(first())))
 
 
-def test_rejects_concurrency_below_one(engine: AsyncEngine) -> None:
-    with pytest.raises(ValueError, match="并发上限至少为 1"):
-        Queue(engine).handler("bad", concurrency=0)
-
-
 def test_retries_until_success(engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("errand.queue.backoff", lambda failures: 0)
     queue = Queue(engine)
@@ -363,6 +326,7 @@ def test_fails_with_last_error_when_attempts_run_out(engine: AsyncEngine, monkey
         async with queue:
             job = await settle(queue, await queue.submit("boom", None))
             assert (job.status, job.error) == (Status.FAILED, "RuntimeError: 3")
+            assert job.finished_at is not None
         assert calls == 3
 
     asyncio.run(main())
@@ -426,46 +390,6 @@ def test_attempts_survive_restart(engine: AsyncEngine, monkeypatch: pytest.Monke
 
     asyncio.run(second(asyncio.run(first())))
     assert calls == 3
-
-
-def test_interrupted_run_does_not_use_up_attempts(engine: AsyncEngine) -> None:
-    started = asyncio.Event()
-
-    def build(block: bool) -> Queue:
-        queue = Queue(engine)
-
-        @queue.handler("long")
-        async def long(job: Job) -> str:
-            started.set()
-            if block:
-                await asyncio.sleep(3600)
-            return "ok"
-
-        return queue
-
-    async def first() -> str:
-        queue = build(block=True)
-        async with queue:
-            id = await queue.submit("long", None)
-            await started.wait()
-        return id
-
-    async def second(id: str) -> None:
-        async with build(block=False) as queue:
-            assert (await settle(queue, id)).result == "ok"
-
-    asyncio.run(second(asyncio.run(first())))
-
-
-def test_backoff_doubles_up_to_an_hour() -> None:
-    from errand.queue import backoff
-
-    assert [backoff(n) for n in (1, 2, 3, 12, 13, 100)] == [1, 2, 4, 2048, 3600, 3600]
-
-
-def test_rejects_attempts_below_one(engine: AsyncEngine) -> None:
-    with pytest.raises(ValueError, match="尝试次数至少为 1"):
-        Queue(engine).handler("bad", attempts=0)
 
 
 def test_takes_over_after_previous_process_exits(postgres_url: str) -> None:

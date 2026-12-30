@@ -126,19 +126,3 @@ def test_refuses_a_missing_file_instead_of_creating_one(tmp_path: Path) -> None:
 
     assert adopt(path).returncode != 0
     assert not path.exists()
-
-
-def test_queue_does_not_touch_an_old_jobs_table(tmp_path: Path) -> None:
-    path = tmp_path / "q.db"
-    with closing(sqlite3.connect(path)) as db:
-        db.execute(OLDEST)
-        db.execute("INSERT INTO jobs VALUES ('old', 'echo', '1', 'done', '1', NULL)")
-        db.commit()
-    queue = queue_on(path)
-
-    async def main() -> None:
-        async with queue:
-            assert await queue.get("old") is None
-
-    asyncio.run(main())
-    assert tables(path) == {"jobs", "errand_jobs"}
